@@ -99,6 +99,7 @@ Add the path to `.scripts/validate_config_ignore.sh` too, then check:
 - `~/.aliases`: aliases for projects on this machine only (also loaded by `.zshrc`)
 - `~/.commands.local`: kept commands for this machine only (`keep -l`, picked with Ctrl-G)
 - `~/.config/machine-name`: this machine's name
+- `~/.config/rt/hosts`: the boxes `rt` (prefix R) can reach by their ssh name, `name [colour]` per line
 - `~/.aws/config`: AWS profiles; `aws-mfa-login <profile>` reads the MFA device from there
 
 ## Careful

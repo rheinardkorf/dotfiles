@@ -1,0 +1,211 @@
+#!/usr/bin/env zsh
+# rt: tmux sessions on the boxes you can ssh into, as local sessions named
+# <box>/<session> (the brackets in the status bar take the box's colour).
+#
+#   rt                    pick a box, then one of its sessions (or a new one)
+#   rt <box>              pick one of that box's sessions (or a new one)
+#   rt <box> <session>    attach to it; it's created on the box if it's new
+#   rt ls                 the boxes, and their sessions
+#   rt kill <box> <session>   kill it on the box, and close its local session
+#                         (prefix X does this for a remote session)
+#   rt restore            attach the remote sessions again after a tmux restore
+#                         (tmux-resurrect brings them back as plain shells; tmux.conf runs this)
+#
+# Boxes and colours: ~/.config/rt/hosts (name [colour] per line; not committed).
+# Detaching on the box (its prefix, then d) closes the local session; a dropped
+# connection reconnects. On the box, nothing is installed: its status bar is
+# turned off, its prefix is C-b (yours stays Ctrl-Space), clipboard and images pass.
+emulate -L zsh
+setopt pipefail
+path=(/opt/homebrew/bin $path)
+
+HOSTS="${RT_HOSTS:-${XDG_CONFIG_HOME:-$HOME/.config}/rt/hosts}"
+self="${0:A}"
+typeset -a BOXES
+typeset -A COLOUR
+# The remote sessions rt has open, "box session" per line (removed when one ends). tmux-resurrect
+# doesn't keep a session's options, so after a restart this is how rt knows which sessions are its
+# own: a local <project>/<branch> session is never touched.
+REG="${XDG_STATE_HOME:-$HOME/.local/state}/rt/open"
+
+die() { print -u2 "rt: $*"; exit 1 }
+
+load_boxes() {
+  [[ -r $HOSTS ]] || die "no boxes yet: list them in ${HOSTS/#$HOME/~} (one per line: name [colour])"
+  local line
+  while IFS= read -r line; do
+    line=${line%%\#*}
+    [[ -n ${line//[[:space:]]/} ]] || continue
+    set -- ${=line}
+    BOXES+=( $1 ); COLOUR[$1]=${2:-peach}
+  done < $HOSTS
+  (( $#BOXES )) || die "no boxes in ${HOSTS/#$HOME/~}"
+}
+
+reg_add() { mkdir -p ${REG:h}; grep -qxF "$1 $2" $REG 2>/dev/null || print -r -- "$1 $2" >> $REG }
+reg_rm()  { [[ -f $REG ]] || return 0; local tmp=$REG.$$; grep -vxF "$1 $2" $REG > $tmp; mv $tmp $REG }
+
+# remote_sessions <box>: its tmux session names; 255 can't connect, 127 no tmux
+remote_sessions() {
+  ssh -o BatchMode=yes -o ConnectTimeout=4 $1 \
+    'command -v tmux >/dev/null 2>&1 || exit 127; tmux ls -F "#{session_name}" 2>/dev/null; exit 0'
+}
+
+# in_box <box>: the box is one of ours
+in_box() { (( ${BOXES[(Ie)$1]} )) || die "unknown box \"$1\" (boxes: ${(j:, :)BOXES}; list them in ${HOSTS/#$HOME/~})" }
+
+# choose_box: fzf over the boxes
+choose_box() {
+  local b
+  b="$(print -rl -- $BOXES | fzf --prompt="box > " --height=~40% --reverse --no-multi)" || return 1
+  print -r -- $b
+}
+
+# choose_session <box>: one of its sessions, or a new one
+choose_session() {
+  local box=$1 out rc pick name=main
+  out="$(remote_sessions $box)"; rc=$?
+  (( rc == 255 )) && die "can't connect to $box"
+  (( rc == 127 )) && die "$box has no tmux"
+  local list="+ new session"
+  [[ -n $out ]] && list+=$'\n'$out
+  pick="$(print -r -- $list | fzf --prompt="$box > " --height=~40% --reverse --no-multi)" || return 1
+  if [[ $pick == "+ new session" ]]; then
+    read -r "name?new session on $box [main]: " || return 1
+    name=${name:-main}
+    name=${name//[.:]/_}        # tmux session names can't contain . or :
+    [[ -n ${name//[[:space:]]/} ]] || return 1
+    print -r -- $name
+  else
+    print -r -- $pick
+  fi
+}
+
+# mark_local <box> <session>: the options that make a local session a remote one
+mark_local() {
+  local box=$1 session=$2 name="$1/$2"
+  tmux set-option -t "=$name:" @remote "$box $session"
+  tmux set-option -w -t "=$name:" automatic-rename off
+  # the brackets in the status bar: the box's colour (yellow while the prefix is held, as for every session)
+  tmux set-option -t "=$name:" @catppuccin_session_color "#{?client_prefix,#{E:@thm_yellow},#{E:@thm_${COLOUR[$box]}}}"
+}
+
+# make_local <box> <session>: a new local session that runs the attach
+make_local() {
+  tmux new-session -d -s "$1/$2" -n $2 -c ~ "$self _loop $1 $2" || return 1
+  mark_local $1 $2
+}
+
+# open <box> <session>: the local session that runs the attach (made once), then go to it
+open() {
+  local box=$1 session=${2//[.:]/_} name
+  name="$box/$session"
+  if tmux has-session -t "=$name" 2>/dev/null; then
+    [[ -n "$(tmux show-options -qv -t "=$name:" @remote)" ]] ||
+      die "a local session called $name already exists (not a remote one); rename it first"
+  else
+    make_local $box $session || die "could not start $name"
+  fi
+  reg_add $box $session
+  if [[ -n $TMUX ]]; then tmux switch-client -t "=$name"; else exec tmux attach -t "=$name"; fi
+}
+
+# _loop <box> <session>: what the local session runs. Attaches (creating the session
+# on the box), and again after a dropped connection; a detach or exit ends it.
+_loop() {
+  local box=$1 session=${(q)2} raw=$2 rc delay=1
+  local cmd="tmux new -A -s $session \\; set status off \\; set prefix C-b \\; set -g set-clipboard on \\; set -g allow-passthrough on"
+  while true; do
+    ssh -t -o ServerAliveInterval=15 -o ServerAliveCountMax=3 $box $cmd
+    rc=$?
+    if (( rc == 255 )); then   # no connection (or it dropped): try again, a bit slower each time
+      print "rt: lost $box; trying again in ${delay}s (ctrl-c to give up)"
+      sleep $delay || { reg_rm $box $raw; return 0 }
+      (( delay < 8 )) && delay=$(( delay * 2 ))
+      continue
+    fi
+    (( rc == 0 )) || { print "rt: $box ended with $rc (any key)"; read -sk1 }
+    reg_rm $box $raw   # it ended on purpose (a dropped tmux server doesn't get here): not for restore
+    return 0
+  done
+}
+
+# kill_session <box> <session>: kill it on the box, then close its local session.
+# Nothing is closed when the box can't be reached: the session would only be orphaned.
+kill_session() {
+  local box=$1 session=${2//[.:]/_} target="=${2//[.:]/_}" rc
+  ssh -o BatchMode=yes -o ConnectTimeout=4 $box \
+    "command -v tmux >/dev/null 2>&1 || exit 127; tmux kill-session -t ${(qq)target} 2>/dev/null; exit 0" 2>/dev/null
+  rc=$?
+  (( rc == 255 )) && { print -u2 "can't connect to $box: $box/$session not killed"; return 1 }
+  (( rc == 127 )) && { print -u2 "$box has no tmux"; return 1 }
+  reg_rm $box $session
+  tmux kill-session -t "=$box/$session" 2>/dev/null
+  return 0
+}
+
+# _kill_here <local session>: prefix X. A remote session (it has @remote) is killed on
+# its box too; any other session is killed as usual. Trouble shows in the status line.
+_kill_here() {
+  local name=$1 remote msg
+  remote="$(tmux show-options -qv -t "=$name:" @remote)"
+  if [[ -z $remote ]]; then tmux kill-session -t "=$name"; return; fi
+  msg="$(kill_session ${=remote} 2>&1)" || tmux display-message "rt: $msg"
+}
+
+# restore: after a tmux restore, attach the remote sessions again. Each one rt had open (REG)
+# comes back as a plain shell, or not at all; a session rt didn't open is never touched.
+restore() {
+  [[ -s $REG ]] || return 0
+  load_boxes
+  local line box session name w pane n=0
+  for line in ${(f)"$(<$REG)"}; do
+    set -- ${=line}; box=$1; session=$2; name="$box/$session"
+    if (( ! ${BOXES[(Ie)$box]} )); then reg_rm $box $session; continue; fi   # no longer one of ours
+    if ! tmux has-session -t "=$name" 2>/dev/null; then
+      make_local $box $session && n=$(( n + 1 )); continue
+    fi
+    [[ -z "$(tmux show-options -qv -t "=$name:" @remote)" ]] || continue   # already running its attach
+    w="$(tmux list-windows -t "=$name:" -F '#{window_id} #{window_name}' | awk -v n="$session" '$2 == n { print $1; exit }')"
+    [[ -n $w ]] || continue
+    pane="$(tmux list-panes -t $w -F '#{pane_id}' | head -1)"
+    tmux respawn-pane -k -t $pane -c ~ "$self _loop $box $session" || continue
+    mark_local $box $session; n=$(( n + 1 ))
+  done
+  (( n )) && tmux display-message "rt: attached $n remote session$( (( n > 1 )) && print s) again"
+  return 0
+}
+
+ls_boxes() {
+  local b s out rc
+  for b in $BOXES; do
+    out="$(remote_sessions $b)"; rc=$?
+    if (( rc == 255 )); then print -r -- "$b  (can't connect)"
+    elif (( rc == 127 )); then print -r -- "$b  (no tmux)"
+    else
+      print -rn -- "$b  "
+      if [[ -z $out ]]; then print "(no sessions)"; else
+        for s in ${(f)out}; do
+          print -rn -- "$s"; tmux has-session -t "=$b/$s" 2>/dev/null && print -rn -- "*"; print -rn -- "  "
+        done; print
+      fi
+    fi
+  done
+  print -- "(* open here)"
+}
+
+case ${1:-} in
+  _loop) shift; _loop "$@" ;;
+  _kill_here) shift; _kill_here "$@" ;;
+  restore) restore ;;
+  ls)    load_boxes; ls_boxes ;;
+  kill)  [[ -n ${3:-} ]] || die "usage: rt kill <box> <session>"
+         load_boxes; in_box $2; kill_session $2 $3 || exit 1 ;;
+  -h|--help|help) awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' $self ;;
+  *)
+    load_boxes
+    box=${1:-}; [[ -n $box ]] || box="$(choose_box)" || exit 0
+    in_box $box
+    session=${2:-}; [[ -n $session ]] || session="$(choose_session $box)" || exit 0
+    open $box $session ;;
+esac

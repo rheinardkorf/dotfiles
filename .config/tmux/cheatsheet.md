@@ -27,7 +27,14 @@
                   (e.g. unleash/fix-auth); it keeps running
    prefix $       rename session
    prefix d       detach (everything keeps running)
-   prefix X       kill current session
+   prefix X       kill current session (a remote one: on its box too)
+
+ REMOTE SESSIONS (rt: tmux on the boxes in ~/.config/rt/hosts, as <box>/<session>)
+   prefix R       pick a box, then one of its sessions (or a new one)
+   rt <box> [s]   same from the shell;  rt ls  boxes and sessions;  rt kill <box> <s>
+   in one         the box's own prefix is C-b (yours stays Ctrl-Space); C-b d detaches
+                  and closes it here; a dropped connection reconnects by itself;
+                  after a tmux restart they attach again
 
  WINDOWS
    prefix c       new window (same dir)
